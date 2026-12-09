@@ -21,10 +21,15 @@
 //       (自检显示 "真实镜像 0 个")。本版改回直接引用, 并在循环前缓存函数指针。
 //       另: dladdr 返回的路径会被截断到 .../Frameworks/, 改为再用镜像枚举按名字补全。
 //
-//   v9  ★ 当前版本 ★
+//   v9  
 //       只 hook _dyld_get_image_name 一个函数: 数量不变、下标不变、header 不变,
 //       只让被隐藏的镜像在枚举里返回 NULL。v8 改了 image_count 导致索引错位,
 //       实机启动即崩 —— 这条路已废弃。
+//
+//   v10 ★ 当前版本 ★
+//       (a) _dyld_get_image_name 不再返回 NULL —— 返回 /usr/lib/libSystem.B.dylib,
+//           Foundation 内部会对镜像名做 strlen/strrchr, NULL 必崩。
+//       (b) 分阶段落盘 YSFStageLog(), 崩溃时也能看出死在哪一步。
 //
 // 纯 Objective-C, 零 Logos 指令, 不依赖 CydiaSubstrate / ElleKit。
 
@@ -149,6 +154,23 @@ static unsigned long long YSFReadSysctlU64(int (*fn)(const char *, void *, size_
     return v;
 }
 
+// 分阶段落盘: 万一下一秒就崩, 也能知道死在哪一步
+static void YSFStageLog(const char *msg) {
+    NSString *line = [NSString stringWithFormat:@"[stage] %s\n", msg];
+    NSString *path = YSFStatusPath();
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        return;
+    }
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh synchronizeFile];
+    } @finally {
+        [fh closeFile];
+    }
+}
 #pragma mark - ========== Keychain / 缓存清理 ==========
 
 static void YSFPurgeKeychain(void) {
@@ -513,8 +535,12 @@ static BOOL YSFShouldHideImage(const char *name) {
 static const char *YSF_fake_image_name(uint32_t idx) {
     if (!YSF_orig_image_name) return NULL;
     const char *n = YSF_orig_image_name(idx);
-    if (YSFShouldHideImage(n)) return NULL;
-    return n;
+    if (!YSFShouldHideImage(n)) return n;
+
+    // 不能返回 NULL: Foundation 内部会对镜像名直接 strlen / strrchr,
+    // 传 NULL 进去就是启动即崩。返回一个良性系统路径,
+    // 字符串操作全部安全, 而扫描方只会看到一条系统库。
+    return "/usr/lib/libSystem.B.dylib";
 }
 
 #pragma mark - ========== swizzle 工具 ==========
@@ -723,6 +749,7 @@ static int YSF_fake_UIApplicationMain(int argc, char *argv[],
                                       NSString *principalClassName,
                                       NSString *delegateClassName) {
     // 此刻目标 App 的类已全部注册, 而 didFinishLaunching 尚未开始
+    YSFStageLog("UIApplicationMain 进入");
     YSFInstallAppHooks("UIApplicationMain");
     // 迟到的安全组件: 再扫三轮
     YSFScheduleRescans();
@@ -738,6 +765,7 @@ static int YSF_fake_UIApplicationMain(int argc, char *argv[],
 __attribute__((constructor, used))
 static void YSFDeviceResetInit(void) {
     @autoreleasepool {
+        YSFStageLog("constructor 进入");
         NSMutableString *log = [NSMutableString string];
 
         NSString *anchorPath = YSFAnchorPath();
@@ -748,7 +776,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v9 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v10 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
@@ -767,6 +795,7 @@ static void YSFDeviceResetInit(void) {
         [log appendFormat:@"派生 IDFV: %@\n", YSFDeriveUUIDString("idfv")];
         [log appendFormat:@"派生 IDFA: %@\n", YSFDeriveUUIDString("idfa")];
 
+        YSFStageLog("清理完成");
         // ---- fishhook: sysctl + UIApplicationMain + dyld 枚举 ----
         YSFResolveOwnImage();
 
@@ -821,6 +850,7 @@ static void YSFDeviceResetInit(void) {
                 YSF_orig_UIApplicationMain ? @"成功" : @"失败(未找到符号)"];
         }
 
+        YSFStageLog("fishhook 完成");
         // ---- dyld 枚举隐藏结果 ----
         [log appendString:@"\n[dyld 镜像名隐藏]\n"];
         [log appendFormat:@"  镜像总数          : %u  (未改动)\n", _dyld_image_count()];
@@ -837,6 +867,7 @@ static void YSFDeviceResetInit(void) {
             [log appendFormat:@"  枚举中返回 NULL 的镜像: %u 个   <-- 应 >= 1\n", blank];
         }
 
+        YSFStageLog("dyld 段完成");
         // ---- 系统类: 任何时刻都在, 构造函数阶段直接装 ----
         BOOL okIDFV = YSFSwizzleClassSelObject("UIDevice", "identifierForVendor", ^{
             return (id)YSFDeriveUUID("idfv");
@@ -876,6 +907,8 @@ static void YSFDeviceResetInit(void) {
                    error:NULL];
 
         // 构造函数阶段先试一次 App 钩子(结果追加到文件)
+        YSFStageLog("自检写入完成, 进 App 钩子(constructor)");
         YSFInstallAppHooks("constructor");
+        YSFStageLog("constructor 结束");
     }
 }
