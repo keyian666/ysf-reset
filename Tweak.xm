@@ -26,10 +26,17 @@
 //       只让被隐藏的镜像在枚举里返回 NULL。v8 改了 image_count 导致索引错位,
 //       实机启动即崩 —— 这条路已废弃。
 //
-//   v10 ★ 当前版本 ★
+//   v10 
 //       (a) _dyld_get_image_name 不再返回 NULL —— 返回 /usr/lib/libSystem.B.dylib,
 //           Foundation 内部会对镜像名做 strlen/strrchr, NULL 必崩。
 //       (b) 分阶段落盘 YSFStageLog(), 崩溃时也能看出死在哪一步。
+//
+//   v11 ★ 当前版本 ★
+//       崩溃根因(已由 .ips 证实): YSF_rebind_section 无条件把页面恢复成 VM_PROT_READ,
+//       连 __DATA(可写段)也被设成只读, 之后本 dylib 的 dispatch_once 令牌一写即
+//       SIGBUS / KERN_PROTECTION_FAILURE。崩在博睿 SDK 的
+//       com.bonree.agent.deviceServiceOperationQueue 调 identifierForVendor 时。
+//       修法: YSF_write_pointer() 先 vm_region_64 查原保护位, 写完按原样恢复。
 //
 // 纯 Objective-C, 零 Logos 指令, 不依赖 CydiaSubstrate / ElleKit。
 
@@ -42,6 +49,7 @@
 #import <sys/sysctl.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
+#import <mach/vm_region.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -156,7 +164,8 @@ static unsigned long long YSFReadSysctlU64(int (*fn)(const char *, void *, size_
 
 // 分阶段落盘: 万一下一秒就崩, 也能知道死在哪一步
 static void YSFStageLog(const char *msg) {
-    NSString *line = [NSString stringWithFormat:@"[stage] %s\n", msg];
+    NSString *line = [NSString stringWithFormat:@"[stage] %@\n",
+                                                [NSString stringWithUTF8String:msg]];
     NSString *path = YSFStatusPath();
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!fh) {
@@ -285,6 +294,39 @@ static void YSF_append_entry(struct YSF_RebindEntry *e) {
     YSF_entries = e;
 }
 
+// 安全改写一个指针槽: 先查该页原本的保护位, 写完按原样恢复。
+// v10 及之前无条件恢复成 VM_PROT_READ, 把 __DATA(可写段)也变成了只读 ——
+// 之后本 dylib 自己 __DATA 里的 dispatch_once 令牌一写就 SIGBUS
+// (崩溃栈: com.bonree.agent.deviceServiceOperationQueue -> dispatch_once_f -> 本 dylib)。
+static void YSF_write_pointer(void **slot, void *value) {
+    vm_address_t addr = (vm_address_t)(uintptr_t)slot;
+    vm_size_t pageSize = (vm_size_t)getpagesize();
+    vm_address_t page = addr & ~(vm_address_t)(pageSize - 1);
+
+    vm_prot_t origProt = VM_PROT_READ | VM_PROT_WRITE;
+    {
+        vm_address_t region = page;
+        vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_port_t objectName = MACH_PORT_NULL;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        if (vm_region_64(mach_task_self(), &region, &regionSize,
+                         VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &count,
+                         &objectName) == KERN_SUCCESS) {
+            origProt = info.protection;
+        }
+        if (objectName != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), objectName);
+        }
+    }
+
+    vm_protect(mach_task_self(), page, pageSize, false,
+               origProt | VM_PROT_WRITE | VM_PROT_COPY);
+    *slot = value;
+    vm_protect(mach_task_self(), page, pageSize, false, origProt);
+}
+
 static void YSF_rebind_section(const struct section_64 *sec,
                                intptr_t slide,
                                const struct nlist_64 *symtab,
@@ -315,13 +357,7 @@ static void YSF_rebind_section(const struct section_64 *sec,
                     *(e->items[i].replaced) = orig;
                 }
 
-                vm_address_t page = (vm_address_t)((uintptr_t)&bindings[j] &
-                                                   ~(uintptr_t)(getpagesize() - 1));
-                vm_size_t len = (vm_size_t)getpagesize() * 2;
-                vm_protect(mach_task_self(), page, len, false,
-                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                bindings[j] = e->items[i].replacement;
-                vm_protect(mach_task_self(), page, len, false, VM_PROT_READ);
+                YSF_write_pointer(&bindings[j], e->items[i].replacement);
             }
         }
     }
@@ -776,7 +812,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v10 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v11 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
