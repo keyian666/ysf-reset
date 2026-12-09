@@ -31,12 +31,17 @@
 //           Foundation 内部会对镜像名做 strlen/strrchr, NULL 必崩。
 //       (b) 分阶段落盘 YSFStageLog(), 崩溃时也能看出死在哪一步。
 //
-//   v11 ★ 当前版本 ★
+//   v11 
 //       崩溃根因(已由 .ips 证实): YSF_rebind_section 无条件把页面恢复成 VM_PROT_READ,
 //       连 __DATA(可写段)也被设成只读, 之后本 dylib 的 dispatch_once 令牌一写即
 //       SIGBUS / KERN_PROTECTION_FAILURE。崩在博睿 SDK 的
 //       com.bonree.agent.deviceServiceOperationQueue 调 identifierForVendor 时。
 //       修法: YSF_write_pointer() 先 vm_region_64 查原保护位, 写完按原样恢复。
+//
+//   v12 ★ 当前版本 ★
+//       设备上装的是 10.3.9, 逆向用的是 10.3.8。越狱检测那批 selector 在 10.3.9 里
+//       已不存在(自检 0 命中, 而银联 HKE 仍 1/1/1/1 说明类确实加载了), 该线放弃。
+//       自检改为验证镜像隐藏是否真的生效(报告 libSystem 的镜像数应为 2)。
 //
 // 纯 Objective-C, 零 Logos 指令, 不依赖 CydiaSubstrate / ElleKit。
 
@@ -812,7 +817,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v11 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v12 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
@@ -895,12 +900,20 @@ static void YSFDeviceResetInit(void) {
         [log appendFormat:@"  get_image_name 重绑: %@\n",
             YSF_orig_image_name ? @"成功" : @"失败"];
         {
+            // 我们把自己的镜像名替换成 /usr/lib/libSystem.B.dylib,
+            // 所以枚举里报告这个路径的镜像数: 正常 1 个, 隐藏生效应变成 2 个。
             uint32_t t = _dyld_image_count();
-            uint32_t blank = 0;
+            uint32_t libSystemSeen = 0;
+            uint32_t ourNameSeen = 0;
             for (uint32_t i = 0; i < t; i++) {
-                if (_dyld_get_image_name(i) == NULL) blank++;
+                const char *n = _dyld_get_image_name(i);
+                if (!n) continue;
+                if (strcmp(n, "/usr/lib/libSystem.B.dylib") == 0) libSystemSeen++;
+                if (strstr(n, "YSFDeviceReset")) ourNameSeen++;
             }
-            [log appendFormat:@"  枚举中返回 NULL 的镜像: %u 个   <-- 应 >= 1\n", blank];
+            [log appendFormat:@"  报告 libSystem 的镜像: %u 个  (正常 1; 隐藏生效应为 2)\n",
+                libSystemSeen];
+            [log appendFormat:@"  仍以真名出现的镜像 : %u 个  (应为 0)\n", ourNameSeen];
         }
 
         YSFStageLog("dyld 段完成");
