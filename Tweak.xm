@@ -15,11 +15,16 @@
 //       逆向证据: 云闪付不用 SecStaticCodeCheckValidity / csops / proc_pidinfo,
 //       只用 _dyld_image_count / _dyld_get_image_name / _dyld_get_image_header /
 //       _dyld_get_image_vmaddr_slide 枚举已加载镜像找可疑 dylib。
-//   v8  ★ 当前版本 ★
+//   v8  
 //       v7 在 YSF_rebind_all 里改用 dlsym(RTLD_DEFAULT,"dyld_image_count") 取指针,
 //       实机返回 NULL -> rebind_all 直接 return -> 所有 fishhook 全部落空
 //       (自检显示 "真实镜像 0 个")。本版改回直接引用, 并在循环前缓存函数指针。
 //       另: dladdr 返回的路径会被截断到 .../Frameworks/, 改为再用镜像枚举按名字补全。
+//
+//   v9  ★ 当前版本 ★
+//       只 hook _dyld_get_image_name 一个函数: 数量不变、下标不变、header 不变,
+//       只让被隐藏的镜像在枚举里返回 NULL。v8 改了 image_count 导致索引错位,
+//       实机启动即崩 —— 这条路已废弃。
 //
 // 纯 Objective-C, 零 Logos 指令, 不依赖 CydiaSubstrate / ElleKit。
 
@@ -441,37 +446,33 @@ static int YSF_fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
     return ENOTSUP;
 }
 
-#pragma mark - ========== dyld 镜像枚举隐藏 ==========
+#pragma mark - ========== dyld 镜像名隐藏 ==========
 
 // 逆向结论: 云闪付不用 SecStaticCodeCheckValidity / csops / proc_pidinfo,
-// 只用四个 dyld API 枚举已加载镜像, 从中找可疑 dylib。
-// 我们注入的 dylib 就在那个列表里 —— 这就是设备级"环境不可信"的来源。
+// 只用 dyld API 枚举已加载镜像, 从中找可疑 dylib。
 //
-// 对策: 让这四个 API 返回一个过滤后的视图(数量减一, 索引重映射)。
-// 自己的路径用 dladdr 动态取, 因此 dylib 改名也躲不掉。
+// v8 曾把四个 dyld API 全部改成过滤视图(数量减一 + 索引重映射) —— 实机云闪付启动即崩。
+// 原因: 改动 _dyld_image_count 会让所有调用方的下标失效, ObjC runtime / Swift runtime
+//       / dladdr / backtrace 都会拿到错位的 header; 且云闪付启动期不断加载框架,
+//       计数一直在变, 映射表跟着重建, 索引随时可能失效。
+//
+// v9 只保留最温和的一刀: 不动数量、不动下标、不动 header,
+// 只让 _dyld_get_image_name 对被隐藏的镜像返回 NULL。
+// 枚举循环照常进行, 只是我们的 dylib "没有名字"。
 
-static uint32_t (*YSF_orig_image_count)(void) = NULL;
 static const char *(*YSF_orig_image_name)(uint32_t) = NULL;
-static const struct mach_header *(*YSF_orig_image_header)(uint32_t) = NULL;
-static intptr_t (*YSF_orig_image_slide)(uint32_t) = NULL;
 
-#define YSF_MAX_IMAGES 4096
-static uint32_t YSF_visible[YSF_MAX_IMAGES];
-static uint32_t YSF_visibleCount = 0;
-static uint32_t YSF_cachedRealCount = 0;
 static char YSF_ownPath[1024] = {0};
 static char YSF_ownBase[256] = {0};
 
 static void YSFResolveOwnImage(void) {
-    // 1) 先用 dladdr 反查
     Dl_info info;
     memset(&info, 0, sizeof(info));
-    if (dladdr((void *)&YSF_orig_image_count, &info) && info.dli_fname && info.dli_fname[0]) {
+    if (dladdr((void *)&YSF_orig_image_name, &info) && info.dli_fname && info.dli_fname[0]) {
         strncpy(YSF_ownPath, info.dli_fname, sizeof(YSF_ownPath) - 1);
     }
 
-    // 2) 实机上 dli_fname 会返回被截断的路径(只到 .../Frameworks/),
-    //    所以再用镜像枚举按已知名字找一遍, 拿到完整路径
+    // dladdr 在实机上可能只返回目录(截断到 .../Frameworks/), 再按名字补全一遍
     uint32_t total = _dyld_image_count();
     for (uint32_t i = 0; i < total; i++) {
         const char *n = _dyld_get_image_name(i);
@@ -501,7 +502,7 @@ static BOOL YSFShouldHideImage(const char *name) {
     static const char *patterns[] = {
         "YSFDeviceReset", "AlipayHKReset", "TrollFools", "TrollStore",
         "substrate", "Substrate", "ellekit", "ElleKit", "libhooker",
-        "frida", "Frida", "TweakInject", "/var/jb/", "libhooker",
+        "frida", "Frida", "TweakInject", "/var/jb/",
     };
     for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
         if (strstr(name, patterns[i])) return YES;
@@ -509,47 +510,11 @@ static BOOL YSFShouldHideImage(const char *name) {
     return NO;
 }
 
-static void YSFRebuildVisible(void) {
-    uint32_t real = YSF_orig_image_count ? YSF_orig_image_count() : 0;
-    YSF_cachedRealCount = real;
-    YSF_visibleCount = 0;
-    for (uint32_t i = 0; i < real && YSF_visibleCount < YSF_MAX_IMAGES; i++) {
-        const char *n = YSF_orig_image_name ? YSF_orig_image_name(i) : NULL;
-        if (YSFShouldHideImage(n)) continue;
-        YSF_visible[YSF_visibleCount++] = i;
-    }
-}
-
-static void YSFEnsureVisible(void) {
-    if (!YSF_orig_image_count) return;
-    if (YSF_orig_image_count() != YSF_cachedRealCount) YSFRebuildVisible();
-}
-
-static uint32_t YSF_fake_image_count(void) {
-    if (!YSF_orig_image_count) return 0;
-    YSFEnsureVisible();
-    return YSF_visibleCount;
-}
-
 static const char *YSF_fake_image_name(uint32_t idx) {
     if (!YSF_orig_image_name) return NULL;
-    YSFEnsureVisible();
-    if (idx >= YSF_visibleCount) return NULL;
-    return YSF_orig_image_name(YSF_visible[idx]);
-}
-
-static const struct mach_header *YSF_fake_image_header(uint32_t idx) {
-    if (!YSF_orig_image_header) return NULL;
-    YSFEnsureVisible();
-    if (idx >= YSF_visibleCount) return NULL;
-    return YSF_orig_image_header(YSF_visible[idx]);
-}
-
-static intptr_t YSF_fake_image_slide(uint32_t idx) {
-    if (!YSF_orig_image_slide) return 0;
-    YSFEnsureVisible();
-    if (idx >= YSF_visibleCount) return 0;
-    return YSF_orig_image_slide(YSF_visible[idx]);
+    const char *n = YSF_orig_image_name(idx);
+    if (YSFShouldHideImage(n)) return NULL;
+    return n;
 }
 
 #pragma mark - ========== swizzle 工具 ==========
@@ -783,7 +748,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v8 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v9 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
@@ -814,14 +779,8 @@ static void YSFDeviceResetInit(void) {
         static struct YSFRebindSpec specs[] = {
             { "sysctlbyname",                   (void *)YSF_fake_sysctlbyname,       (void **)&YSF_orig_sysctlbyname },
             { "UIApplicationMain",              (void *)YSF_fake_UIApplicationMain,  (void **)&YSF_orig_UIApplicationMain },
-            { "dyld_image_count",               (void *)YSF_fake_image_count,        (void **)&YSF_orig_image_count },
-            { "_dyld_image_count",              (void *)YSF_fake_image_count,        (void **)&YSF_orig_image_count },
             { "dyld_get_image_name",            (void *)YSF_fake_image_name,         (void **)&YSF_orig_image_name },
             { "_dyld_get_image_name",           (void *)YSF_fake_image_name,         (void **)&YSF_orig_image_name },
-            { "dyld_get_image_header",          (void *)YSF_fake_image_header,       (void **)&YSF_orig_image_header },
-            { "_dyld_get_image_header",         (void *)YSF_fake_image_header,       (void **)&YSF_orig_image_header },
-            { "dyld_get_image_vmaddr_slide",    (void *)YSF_fake_image_slide,        (void **)&YSF_orig_image_slide },
-            { "_dyld_get_image_vmaddr_slide",   (void *)YSF_fake_image_slide,        (void **)&YSF_orig_image_slide },
         };
         size_t specCount = sizeof(specs) / sizeof(specs[0]);
 
@@ -863,21 +822,20 @@ static void YSFDeviceResetInit(void) {
         }
 
         // ---- dyld 枚举隐藏结果 ----
-        YSFEnsureVisible();
-        [log appendString:@"\n[dyld 枚举隐藏]\n"];
-        [log appendFormat:@"  镜像总数(直读)   : %u\n", _dyld_image_count()];
-        [log appendFormat:@"  本 dylib 路径    : %s\n", YSF_ownPath[0] ? YSF_ownPath : "(未解析)"];
-        [log appendFormat:@"  本 dylib 文件名  : %s\n", YSF_ownBase[0] ? YSF_ownBase : "(空)"];
-        [log appendFormat:@"  image_count 重绑 : %@\n",
-            YSF_orig_image_count ? @"成功" : @"失败"];
-        [log appendFormat:@"  name/header/slide: %d / %d / %d\n",
-            YSF_orig_image_name ? 1 : 0,
-            YSF_orig_image_header ? 1 : 0,
-            YSF_orig_image_slide ? 1 : 0];
-        [log appendFormat:@"  真实镜像 %u 个, 对外可见 %u 个, 已隐藏 %u 个\n",
-            YSF_cachedRealCount, YSF_visibleCount,
-            (YSF_cachedRealCount >= YSF_visibleCount)
-                ? (YSF_cachedRealCount - YSF_visibleCount) : 0];
+        [log appendString:@"\n[dyld 镜像名隐藏]\n"];
+        [log appendFormat:@"  镜像总数          : %u  (未改动)\n", _dyld_image_count()];
+        [log appendFormat:@"  本 dylib 路径     : %s\n", YSF_ownPath[0] ? YSF_ownPath : "(未解析)"];
+        [log appendFormat:@"  本 dylib 文件名   : %s\n", YSF_ownBase[0] ? YSF_ownBase : "(空)"];
+        [log appendFormat:@"  get_image_name 重绑: %@\n",
+            YSF_orig_image_name ? @"成功" : @"失败"];
+        {
+            uint32_t t = _dyld_image_count();
+            uint32_t blank = 0;
+            for (uint32_t i = 0; i < t; i++) {
+                if (_dyld_get_image_name(i) == NULL) blank++;
+            }
+            [log appendFormat:@"  枚举中返回 NULL 的镜像: %u 个   <-- 应 >= 1\n", blank];
+        }
 
         // ---- 系统类: 任何时刻都在, 构造函数阶段直接装 ----
         BOOL okIDFV = YSFSwizzleClassSelObject("UIDevice", "identifierForVendor", ^{
