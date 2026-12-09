@@ -71,6 +71,15 @@
 #define YSF_FAKE_MODEL     "D20AP"
 #define YSF_FAKE_MEMSIZE   (2ULL * 1024 * 1024 * 1024)
 
+// 硬件伪装总开关:
+//   1 = 伪装成 iPhone10,1 (iPhone 8): 机型 / 内存 / GPU 全部改
+//   0 = 保持真实机型 (iPhone12,8 / 3GB / A13), 只替换身份标识
+//
+// 真实 SoC 是 A13, 而 SE2 是唯一一台 4.7 英寸的 A13 机型 ——
+// 想改机型就必然与 hw.cpufamily / GPU 名称 / 各级缓存大小矛盾。
+// 做成开关便于 A/B: 若关闭后仍被拦, 即可确认与硬件画像一致性问题无关。
+static const BOOL YSF_spoofHardware = NO;
+
 #pragma mark - ========== 锚点 ==========
 
 static NSString *YSFAnchorPath(void) {
@@ -455,9 +464,9 @@ static int YSF_fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
         const char *strval = NULL;
         char bootbuf[37] = {0};
 
-        if (strcmp(name, "hw.machine") == 0) {
+        if (YSF_spoofHardware && strcmp(name, "hw.machine") == 0) {
             strval = YSF_FAKE_MACHINE;
-        } else if (strcmp(name, "hw.model") == 0) {
+        } else if (YSF_spoofHardware && strcmp(name, "hw.model") == 0) {
             strval = YSF_FAKE_MODEL;
         } else if (strcmp(name, "kern.bootsessionuuid") == 0) {
             static char cached[37] = {0};
@@ -485,7 +494,7 @@ static int YSF_fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
             return 0;
         }
 
-        if (strcmp(name, "hw.memsize") == 0) {
+        if (YSF_spoofHardware && strcmp(name, "hw.memsize") == 0) {
             unsigned long long numval = YSF_FAKE_MEMSIZE;
             size_t need = sizeof(numval);
             if (oldp == NULL) {
@@ -863,9 +872,12 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v13 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v14 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
+        [log appendFormat:@"硬件伪装 : %@\n",
+            YSF_spoofHardware ? @"开启 (iPhone10,1 / 2GB / A11 GPU)"
+                              : @"关闭 (保持真实机型 iPhone12,8 / 3GB)"];
 
         if (fresh || reroll) {
             YSFPurgeKeychain();
@@ -972,8 +984,10 @@ static void YSFDeviceResetInit(void) {
         });
         BOOL okAttr = YSFSwizzleClassSelBool("ASIdentifierManager",
                                              "isAdvertisingTrackingEnabled", YES);
-        BOOL okMem  = YSFSwizzleClassSelU64("NSProcessInfo", "physicalMemory",
-                                            (unsigned long long)YSF_FAKE_MEMSIZE);
+        BOOL okMem  = YSF_spoofHardware
+            ? YSFSwizzleClassSelU64("NSProcessInfo", "physicalMemory",
+                                    (unsigned long long)YSF_FAKE_MEMSIZE)
+            : NO;
         BOOL okDisk = YSFSwizzleClassSelObject("NSFileManager",
                                                "attributesOfFileSystemForPath:error:", ^{
             double f = YSFDeriveFraction("disk");
@@ -989,7 +1003,7 @@ static void YSFDeviceResetInit(void) {
         });
 
         // GPU 名称: 让 A13 的机器自称 A11, 与 iPhone 8 画像保持一致
-        NSUInteger gpuCount = YSFSpoofMetalDeviceName();
+        NSUInteger gpuCount = YSF_spoofHardware ? YSFSpoofMetalDeviceName() : 0;
 
         [log appendString:@"\n[系统类]\n"];
         [log appendFormat:@"  UIDevice.identifierForVendor                : %@\n", okIDFV ? @"OK" : @"未找到"];
