@@ -11,10 +11,15 @@
 //   v5  App 专属钩子(银联 HKE / 越狱检测)延迟到 UIApplicationMain 安装
 //       (LiveContainer 是先加载 tweak、后 dlopen 目标 App); 增加 dlsym 直读设备真身
 //   v6  UIApplicationMain 之后 1s/3s/8s 各重扫一次, 覆盖延迟加载的安全组件
-//   v7  ★ 当前版本 ★ 把注入的 dylib 从 dyld 镜像枚举里隐藏
+//   v7   把注入的 dylib 从 dyld 镜像枚举里隐藏
 //       逆向证据: 云闪付不用 SecStaticCodeCheckValidity / csops / proc_pidinfo,
 //       只用 _dyld_image_count / _dyld_get_image_name / _dyld_get_image_header /
 //       _dyld_get_image_vmaddr_slide 枚举已加载镜像找可疑 dylib。
+//   v8  ★ 当前版本 ★
+//       v7 在 YSF_rebind_all 里改用 dlsym(RTLD_DEFAULT,"dyld_image_count") 取指针,
+//       实机返回 NULL -> rebind_all 直接 return -> 所有 fishhook 全部落空
+//       (自检显示 "真实镜像 0 个")。本版改回直接引用, 并在循环前缓存函数指针。
+//       另: dladdr 返回的路径会被截断到 .../Frameworks/, 改为再用镜像枚举按名字补全。
 //
 // 纯 Objective-C, 零 Logos 指令, 不依赖 CydiaSubstrate / ElleKit。
 
@@ -354,20 +359,19 @@ static void YSF_rebind_callback(const struct mach_header *mh, intptr_t slide) {
 }
 
 static void YSF_rebind_all(void) {
-    // 用 dlsym 直取真实函数: 这四个 API 在本轮会被自己 hook 掉,
-    // 若继续用 _dyld_* 裸调用, 循环到一半就会被替换成过滤视图, 导致漏镜像。
-    uint32_t (*cnt)(void) =
-        (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "dyld_image_count");
-    const struct mach_header *(*hdr)(uint32_t) =
-        (const struct mach_header *(*)(uint32_t))dlsym(RTLD_DEFAULT, "dyld_get_image_header");
-    intptr_t (*sld)(uint32_t) =
-        (intptr_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "dyld_get_image_vmaddr_slide");
+    // v7 曾在这里用 dlsym(RTLD_DEFAULT,"dyld_image_count") 取指针, 实机返回 NULL,
+    // 导致 rebind_all 直接 return, 所有 hook 全部落空(自检显示"真实镜像 0 个")。
+    // 改回直接引用, 但在循环之前先把函数指针缓存住 ——
+    // 这样既不会在循环中途被自己刚装上的钩子截断, 也不依赖 dlsym 能否解析。
+    uint32_t (*cntFn)(void) = _dyld_image_count;
+    const struct mach_header *(*hdrFn)(uint32_t) = _dyld_get_image_header;
+    intptr_t (*sldFn)(uint32_t) = _dyld_get_image_vmaddr_slide;
 
-    if (!cnt) return;
+    if (!cntFn || !hdrFn || !sldFn) return;
 
-    uint32_t total = cnt();
+    uint32_t total = cntFn();
     for (uint32_t i = 0; i < total; i++) {
-        YSF_rebind_callback(hdr ? hdr(i) : NULL, sld ? sld(i) : 0);
+        YSF_rebind_callback(hdrFn(i), sldFn(i));
     }
     _dyld_register_func_for_add_image(YSF_rebind_callback);
 }
@@ -459,15 +463,29 @@ static char YSF_ownPath[1024] = {0};
 static char YSF_ownBase[256] = {0};
 
 static void YSFResolveOwnImage(void) {
+    // 1) 先用 dladdr 反查
     Dl_info info;
     memset(&info, 0, sizeof(info));
-    // 取本 dylib 内任意一个全局变量的地址, 反查所属镜像路径
-    if (dladdr((void *)&YSF_orig_image_count, &info) && info.dli_fname) {
+    if (dladdr((void *)&YSF_orig_image_count, &info) && info.dli_fname && info.dli_fname[0]) {
         strncpy(YSF_ownPath, info.dli_fname, sizeof(YSF_ownPath) - 1);
-        const char *slash = strrchr(info.dli_fname, '/');
-        const char *base = slash ? slash + 1 : info.dli_fname;
-        strncpy(YSF_ownBase, base, sizeof(YSF_ownBase) - 1);
     }
+
+    // 2) 实机上 dli_fname 会返回被截断的路径(只到 .../Frameworks/),
+    //    所以再用镜像枚举按已知名字找一遍, 拿到完整路径
+    uint32_t total = _dyld_image_count();
+    for (uint32_t i = 0; i < total; i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (!n) continue;
+        if (strstr(n, "YSFDeviceReset") || strstr(n, "AlipayHKReset")) {
+            memset(YSF_ownPath, 0, sizeof(YSF_ownPath));
+            strncpy(YSF_ownPath, n, sizeof(YSF_ownPath) - 1);
+            break;
+        }
+    }
+
+    const char *slash = strrchr(YSF_ownPath, '/');
+    const char *base = slash ? slash + 1 : YSF_ownPath;
+    if (base && *base) strncpy(YSF_ownBase, base, sizeof(YSF_ownBase) - 1);
 }
 
 static BOOL YSFShouldHideImage(const char *name) {
@@ -765,7 +783,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v7 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v8 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
@@ -847,7 +865,9 @@ static void YSFDeviceResetInit(void) {
         // ---- dyld 枚举隐藏结果 ----
         YSFEnsureVisible();
         [log appendString:@"\n[dyld 枚举隐藏]\n"];
+        [log appendFormat:@"  镜像总数(直读)   : %u\n", _dyld_image_count()];
         [log appendFormat:@"  本 dylib 路径    : %s\n", YSF_ownPath[0] ? YSF_ownPath : "(未解析)"];
+        [log appendFormat:@"  本 dylib 文件名  : %s\n", YSF_ownBase[0] ? YSF_ownBase : "(空)"];
         [log appendFormat:@"  image_count 重绑 : %@\n",
             YSF_orig_image_count ? @"成功" : @"失败"];
         [log appendFormat:@"  name/header/slide: %d / %d / %d\n",
