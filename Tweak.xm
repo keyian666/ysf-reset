@@ -1,4 +1,4 @@
-/ YSFDeviceReset —— 云闪付 (com.unionpay.chsp) 设备身份重置
+// YSFDeviceReset —— 云闪付 (com.unionpay.chsp) 设备身份重置
 // 目标: iOS 15.x + TrollStore / LiveContainer
 //
 // ===== 版本历史 (重要: 设备上跑的是哪一版, 看自检文件的标题行) =====
