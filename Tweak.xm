@@ -654,8 +654,14 @@ static NSUInteger YSFSwizzleSelReturnObject(const char *selCStr, id (^value)(voi
     if (!classes) return 0;
 
     for (unsigned int i = 0; i < count; i++) {
+        // 实例方法与类方法都要扫:
+        // objc_copyClassList 只给出类本身, 而 +[... ] 这类类方法挂在元类上,
+        // 只扫 classes[i] 永远看不到类方法 —— 这正是之前越狱检测一直 0 命中的原因。
+        for (int pass = 0; pass < 2; pass++) {
+        Class target = (pass == 0) ? classes[i] : object_getClass(classes[i]);
+        if (!target) continue;
         unsigned int mcount = 0;
-        Method *methods = class_copyMethodList(classes[i], &mcount);
+        Method *methods = class_copyMethodList(target, &mcount);
         if (!methods) continue;
 
         for (unsigned int j = 0; j < mcount; j++) {
@@ -678,6 +684,7 @@ static NSUInteger YSFSwizzleSelReturnObject(const char *selCStr, id (^value)(voi
             }
         }
         free(methods);
+        }   // pass
     }
     free(classes);
     return replaced;
@@ -691,8 +698,14 @@ static NSUInteger YSFSwizzleSelReturnNO(const char *selCStr) {
     if (!classes) return 0;
 
     for (unsigned int i = 0; i < count; i++) {
+        // 实例方法与类方法都要扫:
+        // objc_copyClassList 只给出类本身, 而 +[... ] 这类类方法挂在元类上,
+        // 只扫 classes[i] 永远看不到类方法 —— 这正是之前越狱检测一直 0 命中的原因。
+        for (int pass = 0; pass < 2; pass++) {
+        Class target = (pass == 0) ? classes[i] : object_getClass(classes[i]);
+        if (!target) continue;
         unsigned int mcount = 0;
-        Method *methods = class_copyMethodList(classes[i], &mcount);
+        Method *methods = class_copyMethodList(target, &mcount);
         if (!methods) continue;
 
         for (unsigned int j = 0; j < mcount; j++) {
@@ -713,6 +726,39 @@ static NSUInteger YSFSwizzleSelReturnNO(const char *selCStr) {
             }
         }
         free(methods);
+        }   // pass
+    }
+    free(classes);
+    return replaced;
+}
+
+#pragma mark - ========== GPU 名称 ==========
+
+// Metal 的 GPU 名称会暴露真实 SoC(A13), 与我们伪装的 iPhone 8(A11) 矛盾。
+// 只对类名含 MTL / AGX / GPU 的类做替换, 避免误伤普通对象上的 -[name]。
+static NSUInteger YSFSpoofMetalDeviceName(void) {
+    NSUInteger replaced = 0;
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return 0;
+    SEL sel = sel_registerName("name");
+
+    for (unsigned int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        if (!(strstr(cn, "MTL") || strstr(cn, "AGX") || strstr(cn, "GPU"))) continue;
+
+        for (int pass = 0; pass < 2; pass++) {
+            Class target = (pass == 0) ? classes[i] : object_getClass(classes[i]);
+            if (!target) continue;
+            Method m = YSFFindMethod(target, sel);
+            if (!m) continue;
+            if (method_getNumberOfArguments(m) != 2) continue;
+            IMP imp = imp_implementationWithBlock(^id(id s){ return (id)@"Apple A11 GPU"; });
+            if (!imp) continue;
+            method_setImplementation(m, imp);
+            replaced++;
+        }
     }
     free(classes);
     return replaced;
@@ -817,7 +863,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v12 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v13 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
 
@@ -942,12 +988,17 @@ static void YSFDeviceResetInit(void) {
             };
         });
 
+        // GPU 名称: 让 A13 的机器自称 A11, 与 iPhone 8 画像保持一致
+        NSUInteger gpuCount = YSFSpoofMetalDeviceName();
+
         [log appendString:@"\n[系统类]\n"];
         [log appendFormat:@"  UIDevice.identifierForVendor                : %@\n", okIDFV ? @"OK" : @"未找到"];
         [log appendFormat:@"  ASIdentifierManager.advertisingIdentifier   : %@\n", okIDFA ? @"OK" : @"未找到"];
         [log appendFormat:@"  ASIdentifierManager.isAdvertisingTracking... : %@\n", okAttr ? @"OK" : @"未找到"];
         [log appendFormat:@"  NSProcessInfo.physicalMemory                : %@\n", okMem ? @"OK" : @"未找到"];
         [log appendFormat:@"  NSFileManager.attributesOfFileSystem...     : %@\n", okDisk ? @"OK" : @"未找到"];
+        [log appendFormat:@"  Metal GPU 名称 (Apple A11 GPU)             : 替换 %lu 处\n",
+            (unsigned long)gpuCount];
 
         // 覆盖写: 新一轮自检从头开始
         [log writeToFile:YSFStatusPath()
