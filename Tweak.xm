@@ -741,6 +741,77 @@ static NSUInteger YSFSwizzleSelReturnNO(const char *selCStr) {
     return replaced;
 }
 
+#pragma mark - ========== 上报内容抓取 ==========
+
+// 逆向发现: 云闪付通过
+//   -[X deviceInfoJsonStringWithLocalCertSN:policyContainSeId:]
+// 生成要上传给银联风控的设备信息 JSON。
+// 我们不改行为, 只把返回值抄一份到 Documents/.ysf_payload.txt,
+// 这样能直接看到它到底收集了哪些字段, 而不是靠猜。
+
+static IMP YSF_orig_devInfoJson = NULL;
+
+static void YSFLogPayload(NSString *text) {
+    if (![text isKindOfClass:[NSString class]] || text.length == 0) return;
+    NSString *path = [[YSFAnchorPath() stringByDeletingLastPathComponent]
+                      stringByAppendingPathComponent:@".ysf_payload.txt"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) {
+        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    }
+    NSDictionary *attr = [fm attributesOfItemAtPath:path error:NULL];
+    if (attr && [attr fileSize] > 512 * 1024) return;
+
+    NSString *body = text.length > 8000 ? [text substringToIndex:8000] : text;
+    NSString *line = [NSString stringWithFormat:@"\n===== %@ =====\n%@\n", [NSDate date], body];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        return;
+    }
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    } @finally {
+        [fh closeFile];
+    }
+}
+
+static NSUInteger YSFHookDeviceInfoPayload(void) {
+    SEL sel = sel_registerName("deviceInfoJsonStringWithLocalCertSN:policyContainSeId:");
+    NSUInteger replaced = 0;
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return 0;
+
+    for (unsigned int i = 0; i < count; i++) {
+        for (int pass = 0; pass < 2; pass++) {
+            Class target = (pass == 0) ? classes[i] : object_getClass(classes[i]);
+            if (!target) continue;
+            Method m = YSFFindMethod(target, sel);
+            if (!m) continue;
+            if (method_getNumberOfArguments(m) != 4) continue;
+
+            IMP orig = method_getImplementation(m);
+            if (!YSF_orig_devInfoJson) YSF_orig_devInfoJson = orig;
+
+            IMP imp = imp_implementationWithBlock(^id(id s, id a, id b){
+                id r = nil;
+                if (YSF_orig_devInfoJson) {
+                    r = ((id (*)(id, SEL, id, id))YSF_orig_devInfoJson)(s, sel, a, b);
+                }
+                if ([r isKindOfClass:[NSString class]]) YSFLogPayload((NSString *)r);
+                return r;
+            });
+            if (!imp) continue;
+            method_setImplementation(m, imp);
+            replaced++;
+        }
+    }
+    free(classes);
+    return replaced;
+}
+
 #pragma mark - ========== GPU 名称 ==========
 
 // Metal 的 GPU 名称会暴露真实 SoC(A13), 与我们伪装的 iPhone 8(A11) 矛盾。
@@ -782,6 +853,10 @@ static void YSFInstallAppHooks(const char *phase) {
     @autoreleasepool {
         NSMutableString *log = [NSMutableString string];
         [log appendFormat:@"\n--- App 钩子安装阶段: %s ---\n", phase];
+
+        // 抓取上报给银联风控的设备信息 JSON(只读, 不改行为)
+        NSUInteger payloadHook = YSFHookDeviceInfoPayload();
+        [log appendFormat:@"  deviceInfoJson 抓取钩子 : %lu\n", (unsigned long)payloadHook];
 
         NSUInteger c1 = YSFSwizzleSelReturnObject("GetHkeDeviceIdentifierV8StrongWithArg:", ^{
             return (id)YSFDeriveUUIDString("hke-v8-strong");
@@ -872,7 +947,7 @@ static void YSFDeviceResetInit(void) {
         BOOL fresh  = ![fm fileExistsAtPath:anchorPath];
         BOOL reroll = [fm fileExistsAtPath:rerollPath];
 
-        [log appendFormat:@"=== YSFDeviceReset v14 自检 ===\n"];
+        [log appendFormat:@"=== YSFDeviceReset v15 自检 ===\n"];
         [log appendFormat:@"时间     : %@\n", [NSDate date]];
         [log appendFormat:@"首次运行 : %@    重滚标记 : %@\n", fresh ? @"是" : @"否", reroll ? @"是" : @"否"];
         [log appendFormat:@"硬件伪装 : %@\n",
